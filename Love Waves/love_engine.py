@@ -3,8 +3,8 @@ love_engine.py -- Love-wave dispersion and attenuation in a stack of N isotropic
 viscoelastic layers over a half-space, via the Thomson-Haskell propagator matrix
 and complex phase-velocity root finding.
 
-Single source of truth for `Complex Velocity Method.ipynb`: every driver cell
-does `from love_engine import *`.
+Single source of truth for `Complex Velocity Method.ipynb` and `Model 1.ipynb`:
+every driver cell does `from love_engine import *`.
 
 ======================================================================
 CONVENTIONS  (identical to the write-up; every sign follows from these)
@@ -53,7 +53,7 @@ class Layer:
 #         sum_l  (w_i w_l + Q0^-1 w_l^2) / (w_i^2 + w_l^2) * ahat_l = Q0^-1
 #
 #     No linearisation is needed.  Dropping the Q0^-1 w_l^2 term (the usual
-#     "denominator ~ mu_u" shortcut) biases the realised Q LOW by a relative
+#     "denominator ~ mu_u" shortcut) biases the realised Q LOW by up to
 #     ~ dmu/mu_u (the truncated system enforces Im(mu)/mu_u = 1/Q0, but the
 #     realised Q^-1 = Im(mu)/Re(mu) with Re(mu) < mu_u).
 #     Prescribing dmu = (2/pi) mu_u / Q with ad-hoc equal weights does not
@@ -120,7 +120,7 @@ class GMBank:
         for Q0 in sorted({L_.Qs for L_ in layers}):
             g = self.get(Q0)
             vals = [_mu_unit(g, 2*np.pi*f) for f in freqs]
-            flag = "   [negative weight present -- passivity checked below]" if (g.ahat < 0).any() else ""
+            flag = "   [negative weight present -- passivity verified in self_test]" if (g.ahat < 0).any() else ""
             print(f"   {Q0:7.1f} |  " + "  ".join(f"{v.real/v.imag:7.2f}" for v in vals) + flag)
 
 
@@ -131,6 +131,12 @@ def complex_modulus(layer: Layer, omega: float, bank: GMBank) -> complex:
 def beta_complex(layer: Layer, omega: float, bank: GMBank) -> complex:
     b = np.sqrt(complex_modulus(layer, omega, bank)/layer.rho)
     return b if b.real > 0 else -b                       # branch: Re(beta) > 0
+
+
+def beta_phase(layer: Layer, omega: float, bank: GMBank) -> float:
+    """Physical body-wave shear phase velocity v_S(w) = |beta|^2 / Re(beta)."""
+    b = beta_complex(layer, omega, bank)
+    return (b.real*b.real + b.imag*b.imag)/b.real
 
 
 # ----------------------------------------------------------------------
@@ -157,15 +163,23 @@ def _sin_over(a: complex) -> complex:
 def layer_propagator(layer, omega, c, bank, normalize=True):
     nu, mu = vertical_wavenumber(layer, omega, c, bank)
     a = nu*layer.h
-    C = np.cos(a)
-    T = np.array([[C,                  -layer.h*_sin_over(a)/mu],
-                  [mu*nu*np.sin(a),     C                      ]], dtype=complex)
     if normalize:
-        # A POSITIVE scalar factor leaves the zeros of D unchanged but tames the
-        # e^{|Im(nu h)|} growth that destroys Thomson-Haskell at high frequency.
-        s = np.exp(abs(a.imag))
-        if np.isfinite(s) and s > 1.0:
-            T = T/s
+        # Factor out e^{|Im(nu h)|} analytically BEFORE evaluating trig functions
+        # so high-frequency evanescent layers never overflow.  A positive scalar
+        # factor leaves the zeros of D unchanged.
+        ar, ai = a.real, a.imag
+        s_log = abs(ai)
+        e_plus  = np.exp(1j*ar)*np.exp(-ai - s_log)
+        e_minus = np.exp(-1j*ar)*np.exp(ai - s_log)
+        C = 0.5*(e_plus + e_minus)
+        S = (e_plus - e_minus)/(2j)
+        sinc_sc = (1.0 - a*a/6.0)*np.exp(-s_log) if abs(a) < 1e-6 else S/a
+        T = np.array([[C,          -layer.h*sinc_sc/mu],
+                      [mu*nu*S,     C                 ]], dtype=complex)
+    else:
+        C = np.cos(a)
+        T = np.array([[C,                  -layer.h*_sin_over(a)/mu],
+                      [mu*nu*np.sin(a),     C                      ]], dtype=complex)
     if not np.all(np.isfinite(T)):
         raise FloatingPointError(f"non-finite propagator: nu={nu}, mu={mu}, h={layer.h}")
     return T
@@ -204,6 +218,17 @@ def mode_window(layers, halfspace, omega, bank):
     return lo, hi
 
 
+def _scan_grid(lo, hi, n_scan=2000):
+    """Uniform scan grid augmented with log-clustered points near `hi` so the
+    fundamental mode (which approaches beta_{N+1} quadratically as w -> 0) and
+    near-cutoff overtones are never stepped over."""
+    span = hi - lo
+    g_unif = np.linspace(lo + 1e-6*lo, hi - 1e-6*hi, n_scan)
+    g_tail = hi - span*np.geomspace(1e-7, 1e-2, 160)
+    g_tail = g_tail[(g_tail > lo + 1e-6*lo) & (g_tail < hi - 1e-8*hi)]
+    return np.unique(np.concatenate([g_unif, g_tail]))
+
+
 def _newton(f, c0, box, tol=1e-12, itmax=200):
     """Newton on the complex D.  `box` = (c_min, c_max) confines the iterate to the
     physical strip; a step outside it aborts rather than driving nu -> inf.
@@ -226,8 +251,39 @@ def _newton(f, c0, box, tol=1e-12, itmax=200):
         if not np.isfinite(c) or not (c_min < c.real < c_max) or c.imag < 0:
             return complex("nan")
         if abs(step) < tol*abs(c):
-            break
-    return c
+            return c
+    return complex("nan")
+
+
+def find_real_roots(omega, layers, halfspace, bank, n_modes=5, n_scan=2000):
+    """Real-axis roots of Re(D(w, c_real)) = 0 inside the trapped-mode window."""
+    lo, hi = mode_window(layers, halfspace, omega, bank)
+    if not hi > lo:
+        return []
+
+    def D_real_safe(x):
+        try:
+            v = dispersion(x, omega, layers, halfspace, bank).real
+            return v if np.isfinite(v) else np.nan
+        except (FloatingPointError, ZeroDivisionError, OverflowError, ValueError):
+            return np.nan
+
+    grid = _scan_grid(lo, hi, n_scan)
+    v = np.array([D_real_safe(c) for c in grid])
+    roots = []
+    for i in range(len(grid) - 1):
+        if not (np.isfinite(v[i]) and np.isfinite(v[i+1])):
+            continue
+        if v[i] == 0.0 or np.sign(v[i]) == np.sign(v[i+1]):
+            continue
+        try:
+            cr = brentq(D_real_safe, grid[i], grid[i+1], xtol=1e-11, rtol=1e-14)
+        except Exception:
+            continue
+        if all(abs(cr - r) > 1e-6*cr for r in roots):
+            roots.append(cr)
+    roots.sort()
+    return roots[:n_modes]
 
 
 def find_modes(omega, layers, halfspace, bank, n_modes=5, n_scan=2000, seeds=()):
@@ -239,28 +295,20 @@ def find_modes(omega, layers, halfspace, bank, n_modes=5, n_scan=2000, seeds=())
     def D(c):
         return dispersion(c, omega, layers, halfspace, bank)
 
-    def D_real_safe(x):
-        try:
-            v = D(x).real
-            return v if np.isfinite(v) else np.nan
-        except (FloatingPointError, ZeroDivisionError, OverflowError, ValueError):
-            return np.nan
-
     box = (0.5*lo, 1.5*hi)                                  # generous but finite
     cands = [_newton(D, s, box) for s in seeds]             # continuation seeds
 
-    grid = np.linspace(lo*(1 + 1e-6), hi*(1 - 1e-6), n_scan)
-    v = np.array([D_real_safe(c) for c in grid])
+    # Add complex seeds near both edges of the trapped window:
+    #  * near `hi` so M0 is found at very low frequency before Re(D) oscillates
+    #  * near `lo` so M0 is found at high frequency even after Re(D)=0 leaves (lo, hi)
+    b_hs = beta_complex(halfspace, omega, bank)
+    b_lo = min((beta_complex(L_, omega, bank) for L_ in layers), key=lambda z: z.real)
+    for frac in (1e-4, 1e-3, 1e-2):
+        cands.append(_newton(D, complex(hi - frac*(hi - lo), b_hs.imag), box))
+        cands.append(_newton(D, complex(lo + frac*(hi - lo), b_lo.imag), box))
+
     Q_scale = 2.0*max(L_.Qs for L_ in layers)
-    for i in range(len(grid) - 1):
-        if not (np.isfinite(v[i]) and np.isfinite(v[i+1])):
-            continue
-        if v[i] == 0.0 or np.sign(v[i]) == np.sign(v[i+1]):
-            continue
-        try:
-            cr = brentq(D_real_safe, grid[i], grid[i+1], xtol=1e-11, rtol=1e-14)
-        except Exception:
-            continue
+    for cr in find_real_roots(omega, layers, halfspace, bank, n_modes=max(n_modes*2, 12), n_scan=n_scan):
         cands.append(_newton(D, complex(cr, cr/Q_scale), box))
 
     out = []
@@ -270,7 +318,10 @@ def find_modes(omega, layers, halfspace, bank, n_modes=5, n_scan=2000, seeds=())
         if not lo < c.real < hi:                            # reject leaky roots
             continue
         try:
-            resid, scale = abs(D(c)), max(abs(D(c*1.01)), 1.0)
+            # Perturb inward into the trapped window to avoid crossing the branch cut
+            c_ref = c*(0.99 if c.real > 0.5*(lo + hi) else 1.01)
+            resid = abs(D(c))
+            scale = max(abs(D(c_ref)), abs(D(c*(1.0 - 1e-3))), 1e-30)
         except (FloatingPointError, ZeroDivisionError, OverflowError, ValueError):
             continue
         if resid > 1e-6*scale:                              # scale-free residual test
@@ -293,55 +344,83 @@ def observables(c: complex, omega: float):
 
 
 # ----------------------------------------------------------------------
-# 4.  Self-checks.  Cheap, and they catch every sign error in this file.
+# 4.  Self-checks.  Cheap, and they catch every sign/passivity error in this file.
 # ----------------------------------------------------------------------
-def self_test(layers, halfspace, bank, omega, c):
+def self_test(layers, halfspace, bank, omega, c, f_sweep=None):
+    # 1. Unimodularity: det(G) = 1
     d = np.linalg.det(global_propagator(layers, omega, c, bank, normalize=False))
     assert abs(d - 1) < 1e-8, f"det(G) = {d}, expected 1"
 
+    # 2. Half-space radiation/decay branch
     nu6, mu6 = vertical_wavenumber(halfspace, omega, c, bank, halfspace=True)
     assert nu6.imag < 0, f"half-space branch wrong: Im(nu) = {nu6.imag}"
     assert abs(np.exp(-1j*nu6*1e3)) < 1.0, "half-space field grows with depth"
 
+    # 3. Full-band GMB passivity (Im(mu) > 0), Q accuracy, and asymptotic passivity
+    f_lo, f_hi = f_sweep if f_sweep is not None else (omega/(2*np.pi), omega/(2*np.pi))
+    f_grid = np.logspace(np.log10(f_lo), np.log10(f_hi), 200) if f_hi > f_lo else np.array([f_lo])
     for L_ in list(layers) + [halfspace]:
-        mu = complex_modulus(L_, omega, bank)
-        assert mu.imag > 0, f"non-dissipative modulus, beta={L_.beta}"
-        q = mu.real/mu.imag
-        assert abs(q - L_.Qs)/L_.Qs < 0.05, f"realised Q={q:.2f} vs target {L_.Qs}"
+        g = bank.get(L_.Qs)
+        assert np.sum(g.ahat/g.omega_l) > 0, f"low-w passivity violated for Q={L_.Qs}"
+        assert np.sum(g.ahat*g.omega_l) > 0, f"high-w passivity violated for Q={L_.Qs}"
+        for f_chk in f_grid:
+            mu = complex_modulus(L_, 2*np.pi*f_chk, bank)
+            assert mu.imag > 0, f"non-dissipative modulus at f={f_chk:.3g}Hz, Q={L_.Qs}"
+            q = mu.real/mu.imag
+            assert abs(q - L_.Qs)/L_.Qs < 0.02, f"realised Q={q:.2f} vs target {L_.Qs} at {f_chk:.3g}Hz"
 
-    # single-layer reduction: the assembled D must equal the closed form
-    #   D = mu1 nu1 sin(nu1 h1) - i mu_hs nu_hs cos(nu1 h1)
-    # (the write-up's N=1 check; it pins every sign in T and V at once)
+    # 4. Single-layer reduction: assembled D must equal the closed form
+    #    D = mu1 nu1 sin(nu1 h1) - i mu_hs nu_hs cos(nu1 h1)
     L1 = layers[0]
     nu1, mu1 = vertical_wavenumber(L1, omega, c, bank)
     D_code = dispersion(c, omega, [L1], halfspace, bank, normalize=False)
     D_ref = mu1*nu1*np.sin(nu1*L1.h) - 1j*mu6*nu6*np.cos(nu1*L1.h)
     assert abs(D_code - D_ref) < 1e-9*abs(D_ref), "single-layer D mismatch"
 
-    print("self_test passed: det(G)=1, half-space decays, Im(mu)>0, Q on target, "
-          "single-layer D = closed form.")
+    # 5. Near-elastic limit (Q = 1e5): complex solver must reproduce the classical
+    #    elastic Love dispersion root tan(nu1 h1) = mu2 gamma2 / (mu1 nu1).
+    if halfspace.beta > L1.beta:
+        L1_el = Layer(L1.h, L1.rho, L1.beta, 1e5)
+        hs_el = Layer(np.inf, halfspace.rho, halfspace.beta, 1e5)
+        f_el = 0.25*L1.beta/L1.h                     # ~quarter-wavelength frequency
+        w_el = 2*np.pi*f_el
+        bank_el = GMBank(f_band=(f_el/10.0, f_el*10.0), per_decade=4, f_ref=f_el)
+        mu1_el, mu2_el = L1.rho*L1.beta**2, halfspace.rho*halfspace.beta**2
+        def f_classic(vel):
+            k = w_el/vel
+            n1 = k*np.sqrt((vel/L1.beta)**2 - 1.0)
+            g2 = k*np.sqrt(1.0 - (vel/halfspace.beta)**2)
+            return mu1_el*n1*np.sin(n1*L1.h) - mu2_el*g2*np.cos(n1*L1.h)
+        c_classic = brentq(f_classic, L1.beta*(1 + 1e-6), halfspace.beta*(1 - 1e-6), xtol=1e-13)
+        modes_el = find_modes(w_el, [L1_el], hs_el, bank_el, n_modes=1)
+        assert len(modes_el) >= 1, "near-elastic test found no mode"
+        rel_err = abs(observables(modes_el[0], w_el)[0] - c_classic)/c_classic
+        assert rel_err < 1e-7, f"near-elastic root mismatch: rel_err={rel_err:.2e}"
+
+    print("self_test passed: det(G)=1, half-space decays, full-band Im(mu)>0 & Q on target, "
+          "single-layer D = closed form, near-elastic limit verified.")
 
 
 def build_model(model_id=1):
-    if model_id == 1:      # Table 4
+    if model_id == 1:      # Table 4 (Yuan et al., 2024)
         layers = [Layer(5, 2000, 180, 18),
                   Layer(5, 2000, 300, 30),
                   Layer(5, 2000, 420, 42)]
         halfspace = Layer(np.inf, 2000, 500, 50)
-    elif model_id == 2:  
+    elif model_id == 2:
         layers = [Layer(10, 1800,  200, 20),
                   Layer(20, 2200,  600, 40),
                   Layer(25, 2400,  800, 50),
                   Layer(30, 2600, 1000, 60)]
         halfspace = Layer(np.inf, 3000, 1500, 100)
-    elif model_id == 3:    # Table S1
+    elif model_id == 3:    # Table S1 (Yuan et al., 2024)
         layers = [Layer(10e3, 2500, 2500, 250),
                   Layer(10e3, 2600, 3300, 330),
                   Layer(10e3, 2700, 3600, 360),
                   Layer(10e3, 2800, 4000, 400),
                   Layer(10e3, 2900, 4300, 430)]
         halfspace = Layer(np.inf, 3000, 4500, 450)
-    else:  # Table S2
+    else:                  # Table S2 (Yuan et al., 2024)
         layers = [Layer(3, 1820, 190, 19),
                   Layer(4, 1860, 320, 32),
                   Layer(5, 1910, 280, 28),
@@ -362,7 +441,8 @@ def run_dispersion(model_id=1, n_modes=7, freq_min=0.1, freq_max=80.0, n_freq=20
 
     bank.report(layers + [halfspace], [freq_min, np.sqrt(freq_min*freq_max), freq_max])
     self_test(layers, halfspace, bank, omega=2*np.pi*np.sqrt(freq_min*freq_max),
-              c=0.5*(min(L_.beta for L_ in layers) + halfspace.beta) + 1j)
+              c=0.5*(min(L_.beta for L_ in layers) + halfspace.beta) + 1j,
+              f_sweep=(freq_min, freq_max))
 
     freq  = np.linspace(freq_min, freq_max, n_freq)
     c_ph  = np.full((n_modes, n_freq), np.nan)
@@ -394,15 +474,15 @@ def plot_results(freq, c_ph, alpha, Q_L, layers, halfspace, bank, model_id):
     n_modes = c_ph.shape[0]
     colors  = plt.cm.plasma(np.linspace(0, 0.88, n_modes))
     w = 2*np.pi*freq
-    b_lo = np.array([min(beta_complex(L_, wi, bank).real for L_ in layers) for wi in w])
-    b_hi = np.array([beta_complex(halfspace, wi, bank).real for wi in w])
+    b_lo = np.array([min(beta_phase(L_, wi, bank) for L_ in layers) for wi in w])
+    b_hi = np.array([beta_phase(halfspace, wi, bank) for wi in w])
 
     fig, ax = plt.subplots(1, 2, figsize=(12, 4.6), dpi=600)
     for m in range(n_modes):
         ax[0].plot(freq, c_ph[m],  color=colors[m], lw=1.3, label=f"M{m}")
         ax[1].plot(freq, alpha[m], color=colors[m], lw=1.3, label=f"M{m}")
-    ax[0].plot(freq, b_lo, "k:",  lw=1, label=r"$\min_j \Re\,\beta_j(\omega)$")
-    ax[0].plot(freq, b_hi, "k--", lw=1, label=r"$\Re\,\beta_{N+1}(\omega)$")
+    ax[0].plot(freq, b_lo, "k:",  lw=1, label=r"$\min_j v_{S,j}(\omega)$")
+    ax[0].plot(freq, b_hi, "k--", lw=1, label=r"$v_{S,N+1}(\omega)$")
     ax[0].set_xlabel("Frequency (Hz)"); ax[0].set_ylabel("Phase velocity (m/s)")
     ax[1].set_xlabel("Frequency (Hz)"); ax[1].set_ylabel(r"Attenuation $\alpha$ (1/m)")
     for a in ax:
@@ -418,81 +498,82 @@ def plot_results(freq, c_ph, alpha, Q_L, layers, halfspace, bank, model_id):
 
 def plot_results_full(freq, c_ph, alpha, Q_L, layers, halfspace, bank, model_id):
     """Separate figures: (a) phase velocity, (b) attenuation, (c) 3D alpha-c-f."""
-    n_modes = c_ph.shape[0]
-    n_used  = int(np.isfinite(c_ph).any(axis=1).sum())
+    n_used = int(np.isfinite(c_ph).any(axis=1).sum())
     if n_used == 0:
         print("No trapped modes in this band.")
         return
     colors = plt.cm.viridis(np.linspace(0, 0.9, n_used))
     w = 2*np.pi*freq
-    b_lo = np.array([min(beta_complex(L_, wi, bank).real for L_ in layers) for wi in w])
-    b_hi = np.array([beta_complex(halfspace, wi, bank).real for wi in w])
+    b_lo = np.array([min(beta_phase(L_, wi, bank) for L_ in layers) for wi in w])
+    b_hi = np.array([beta_phase(halfspace, wi, bank) for wi in w])
 
     # (a) phase velocity ------------------------------------------------
-    plt.figure(figsize=(7, 5), dpi=600)
+    fig, ax = plt.subplots(figsize=(7.6, 5), dpi=600)
     for m in range(n_used):
-        plt.plot(freq, c_ph[m], color=colors[m], lw=1.3, label=f"M{m}")
-    plt.plot(freq, b_lo, "k:",  lw=1, label=r"$\min_j \Re\,\beta_j(\omega)$")
-    plt.plot(freq, b_hi, "k--", lw=1, label=r"$\Re\,\beta_{N+1}(\omega)$")
-    plt.xlabel("Frequency (Hz)"); plt.ylabel("Phase velocity (m/s)")
-    plt.xlim(freq.min(), freq.max())
-    plt.title(f"Model {model_id}: Love wave dispersion", fontsize=11, fontweight="bold")
-    plt.grid(True, ls=":", alpha=0.3)
-    plt.legend(fontsize="x-small", ncol=3, loc="upper right", edgecolor="black")
-    plt.tight_layout()
-    plt.savefig(f"Model_{model_id}_PhaseVelocity.png", dpi=600, bbox_inches="tight")
+        ax.plot(freq, c_ph[m], color=colors[m], lw=1.3, label=f"M{m}")
+    ax.plot(freq, b_lo, "k:",  lw=1, label=r"$\min_j v_{S,j}(\omega)$")
+    ax.plot(freq, b_hi, "k--", lw=1, label=r"$v_{S,N+1}(\omega)$")
+    ax.set_xlabel("Frequency (Hz)"); ax.set_ylabel("Phase velocity (m/s)")
+    ax.set_xlim(freq.min(), freq.max())
+    ax.set_title(f"Model {model_id}: Love wave dispersion", fontsize=11, fontweight="bold")
+    ax.grid(True, ls=":", alpha=0.3)
+    ax.legend(fontsize="x-small", loc="upper left", bbox_to_anchor=(1.02, 1.0),
+              borderaxespad=0.0, edgecolor="black")
+    fig.tight_layout()
+    fig.savefig(f"Model_{model_id}_PhaseVelocity.png", dpi=600, bbox_inches="tight")
     plt.show()
 
     # (b) attenuation ---------------------------------------------------
-    plt.figure(figsize=(7, 5), dpi=600)
+    fig, ax = plt.subplots(figsize=(7, 5), dpi=600)
     for m in range(n_used):
-        plt.plot(freq, alpha[m], color=colors[m], lw=1.3, label=f"M{m}")
-    plt.xlabel("Frequency (Hz)"); plt.ylabel(r"Attenuation $\alpha$ (1/m)")
-    plt.xlim(freq.min(), freq.max())
-    plt.title(f"Model {model_id}: Love wave attenuation", fontsize=11, fontweight="bold")
-    plt.grid(True, ls=":", alpha=0.3)
-    plt.legend(fontsize="x-small", ncol=3, edgecolor="black")
-    plt.ticklabel_format(axis="y", style="scientific", scilimits=(0, 0))
-    plt.tight_layout()
-    plt.savefig(f"Model_{model_id}_Attenuation.png", dpi=600, bbox_inches="tight")
+        ax.plot(freq, alpha[m], color=colors[m], lw=1.3, label=f"M{m}")
+    ax.set_xlabel("Frequency (Hz)"); ax.set_ylabel(r"Attenuation $\alpha$ (1/m)")
+    ax.set_xlim(freq.min(), freq.max())
+    ax.set_title(f"Model {model_id}: Love wave attenuation", fontsize=11, fontweight="bold")
+    ax.grid(True, ls=":", alpha=0.3)
+    ax.legend(fontsize="x-small", ncol=3, edgecolor="black")
+    ax.ticklabel_format(axis="y", style="scientific", scilimits=(0, 0))
+    fig.tight_layout()
+    fig.savefig(f"Model_{model_id}_Attenuation.png", dpi=600, bbox_inches="tight")
     plt.show()
 
     # (c) 3D alpha-c-f ---------------------------------------------------
-    fig = plt.figure(figsize=(9, 6), dpi=600)
+    fig = plt.figure(figsize=(9.5, 6.2), dpi=600)
     ax = fig.add_subplot(111, projection="3d")
     for m in range(n_used):
         ok = np.isfinite(c_ph[m]) & np.isfinite(alpha[m])
         ax.plot(c_ph[m, ok], freq[ok], alpha[m, ok], color=colors[m], lw=1.3, label=f"M{m}")
-    # ax.set_xlabel("Frequency (Hz)"); ax.set_ylabel("Phase velocity (m/s)")
-    ax.set_xlabel("Phase velocity (m/s)"); ax.set_ylabel("Frequency (Hz)") 
-    ax.set_zlabel(r"$\alpha$ (1/m)")
+    ax.set_xlabel("Phase velocity (m/s)", labelpad=8)
+    ax.set_ylabel("Frequency (Hz)", labelpad=8)
+    ax.set_zlabel(r"$\alpha$ (1/m)", labelpad=10)
     ax.set_title(rf"Model {model_id}: 3D $\alpha$-$c$-$f$", fontsize=11, fontweight="bold")
-    ax.legend(fontsize="x-small")
-    fig.tight_layout()
-    fig.savefig(f"Model_{model_id}_3D_alpha_c_f.png", dpi=600, bbox_inches="tight")
+    ax.legend(fontsize="x-small", loc="upper left", bbox_to_anchor=(1.04, 0.98))
+    ax.set_box_aspect(None, zoom=0.84)
+    fig.savefig(f"Model_{model_id}_3D_alpha_c_f.png", dpi=600, bbox_inches="tight", pad_inches=0.35)
     plt.show()
 
 
 # ======================================================================
 # 6.  Attenuation, three ways.
 #
-#   1. "Simplified"   alpha = omega / (2 c Q_eff),  Q_eff a thickness-weighted
+#   1. "Simplified"   alpha = omega / (2 c_phase Q_eff),  Q_eff a thickness-weighted
 #      mean of the layer Q's.  Ignores the mode shape entirely: a mode that
 #      lives mostly in one layer should feel THAT layer's Q, not the average.
 #
-#   2. "Perturbation" fix Re(c) at the real-axis root of Re(D) and minimise
-#      |D| over Im(c).  This is what the original notebook called the complex
-#      velocity method.  It is accurate only while Im(c)/Re(c) is small.
+#   2. "Perturbation" fix Re(c) at the real-axis root c_real of Re(D) = 0 and
+#      minimise |D(c_real + i c_i)| over c_i.  This is what the original
+#      notebook called the complex velocity method.  It is accurate only while
+#      Im(c)/Re(c) is small and Re(c_exact) stays close to the real-axis root.
 #
 #   3. "Exact"        solve D(omega, c) = 0 in the complex c-plane by Newton.
 #      This is the actual eigenvalue; 1 and 2 are approximations to it.
 #
 # In every case  alpha = -Im(k) = omega*Im(c)/|c|^2,  NOT omega*Im(c)/Re(c)^2.
 # ======================================================================
-def alpha_simplified(omega, c_real, layers):
+def alpha_simplified(omega, c_phase, layers):
     total_h = sum(L_.h for L_ in layers if np.isfinite(L_.h))
     Q_eff = sum(L_.Qs*L_.h for L_ in layers if np.isfinite(L_.h))/total_h
-    return omega/(2.0*c_real*Q_eff)
+    return omega/(2.0*c_phase*Q_eff)
 
 
 def alpha_perturbation(omega, c_real, layers, halfspace, bank):
@@ -503,38 +584,42 @@ def alpha_perturbation(omega, c_real, layers, halfspace, bank):
         except (FloatingPointError, ZeroDivisionError, OverflowError, ValueError):
             return np.inf
     Q_min = min(L_.Qs for L_ in layers)
-    res = minimize_scalar(obj, bounds=(0.0, c_real/Q_min), method="bounded",
+    # Allow for c/U > 1 (where Q_L can drop well below Q_min) without clipping ci
+    ci_max = min(0.5*c_real, 4.0*c_real/Q_min)
+    res = minimize_scalar(obj, bounds=(0.0, ci_max), method="bounded",
                           options={"xatol": 1e-12})
     c_imag = max(res.x, 0.0)
     return omega*c_imag/(c_real**2 + c_imag**2), c_imag
 
 
 # ----------------------------------------------------------------------
-# 7.  Eigenfunction.
+# 7.  Eigenfunction (overflow-safe upward propagator walk).
 #
 #   Start from the half-space state vector V = (1, -i mu_{N+1} nu_{N+1}) with
-#   Im(nu_{N+1}) < 0, and walk UP through the layers with the field matrices,
-#   solving a_j = E_j(h_j)^{-1} f_bottom at each step.
+#   Im(nu_{N+1}) < 0, and walk UP through each layer using the exact upward
+#   propagator T_j(xi) for xi = h_j - z_local in [0, h_j], scaling each step by
+#   exp(|Im(nu_j xi)|) and tracking log-scale so no exponential ever overflows
+#   and nu_j = 0 is handled smoothly via _sin_over.
 #
 #   Evaluated at the TRUE COMPLEX root, this satisfies sigma_yz(0) = 0 to
-#   machine precision.  With the wrong half-space branch the residual is O(1),
-#   i.e. the eigenfunction does not satisfy the free surface at all.  Note the
-#   branch error does NOT cancel here, because no propagator T_j is involved.
+#   machine precision.
 # ----------------------------------------------------------------------
 def compute_eigenfunction(omega, c, layers, halfspace, bank, n_points=400, n_hs_depths=3.0):
     nu6, mu6 = vertical_wavenumber(halfspace, omega, c, bank, halfspace=True)
     f = np.array([1.0 + 0j, -1j*mu6*nu6], dtype=complex)     # V * B_{N+1},  B=1
 
-    amps = []
+    # Walk upward across interfaces, storing normalized bottom state & log-scale per layer
+    layer_states = []
+    log_scale = 0.0
     for j in range(len(layers) - 1, -1, -1):
         L_ = layers[j]
         nu, mu = vertical_wavenumber(L_, omega, c, bank)
-        ep, em = np.exp(1j*nu*L_.h), np.exp(-1j*nu*L_.h)
-        E_bot = np.array([[ep, em], [1j*mu*nu*ep, -1j*mu*nu*em]], dtype=complex)
-        a_j = np.linalg.solve(E_bot, f)
-        amps.insert(0, (a_j, nu, mu))
-        E_top = np.array([[1.0, 1.0], [1j*mu*nu, -1j*mu*nu]], dtype=complex)
-        f = E_top @ a_j
+        layer_states.insert(0, (f.copy(), log_scale, nu, mu, L_.h))
+        a = nu*L_.h
+        s_log = abs(a.imag)
+        T = layer_propagator(L_, omega, c, bank, normalize=True)
+        f = T @ f
+        log_scale += s_log
 
     u0, s0 = f
     nu1, mu1 = vertical_wavenumber(layers[0], omega, c, bank)
@@ -543,19 +628,40 @@ def compute_eigenfunction(omega, c, layers, halfspace, bank, n_points=400, n_hs_
     H = sum(L_.h for L_ in layers)
     z_hs = n_hs_depths/abs(nu6.imag) if nu6.imag != 0 else H
     z = np.linspace(0.0, H + z_hs, n_points)
-    u = np.zeros_like(z, dtype=complex)
+    u_scaled = np.zeros_like(z, dtype=complex)
+    u_logsc  = np.full_like(z, -np.inf, dtype=float)
 
     z0 = 0.0
-    for (a_j, nu, mu), L_ in zip(amps, layers):
-        m = (z >= z0) & (z <= z0 + L_.h)
-        zl = z[m] - z0
-        u[m] = a_j[0]*np.exp(1j*nu*zl) + a_j[1]*np.exp(-1j*nu*zl)
-        z0 += L_.h
-    # Half-space: B_{N+1} = 1 by construction, so u(z) = exp(-i nu6 (z-H)),
-    # which equals 1 at z = H and therefore matches the layer stack continuously.
-    m = z > H
-    u[m] = np.exp(-1j*nu6*(z[m] - H))
+    for f_bot, ls_bot, nu, mu, h in layer_states:
+        m = (z >= z0) & (z <= z0 + h)
+        if np.any(m):
+            xi = (z0 + h) - z[m]                       # distance upward from layer bottom
+            a = nu*xi
+            s_loc = np.abs(a.imag)
+            # Evaluate cos(a)/exp(|Im a|) and (sin(a)/a)/exp(|Im a|) without overflow
+            # cos(x + iy)/e^{|y|} = 0.5*(e^{ix}*e^{-y-|y|} + e^{-ix}*e^{y-|y|})
+            ar, ai = a.real, a.imag
+            e_plus  = np.exp(1j*ar)*np.exp(-ai - s_loc)
+            e_minus = np.exp(-1j*ar)*np.exp(ai - s_loc)
+            C_sc = 0.5*(e_plus + e_minus)
+            S_sc = (e_plus - e_minus)/(2j)
+            small = np.abs(a) < 1e-6
+            sinc_sc = np.empty_like(a)
+            sinc_sc[small]  = (1.0 - a[small]**2/6.0)*np.exp(-s_loc[small])
+            sinc_sc[~small] = S_sc[~small]/a[~small]
+            u_scaled[m] = C_sc*f_bot[0] - (xi*sinc_sc/mu)*f_bot[1]
+            u_logsc[m]  = ls_bot + s_loc
+        z0 += h
 
+    # Half-space: B_{N+1} = 1 by construction, u(z) = exp(-i nu6 (z - H)), log-scale = 0
+    m = z > H
+    if np.any(m):
+        u_scaled[m] = np.exp(-1j*nu6*(z[m] - H))
+        u_logsc[m]  = 0.0
+
+    # Combine scaled amplitudes relative to the peak log-scale (prevents overflow/underflow)
+    ls_max = np.max(u_logsc)
+    u = u_scaled * np.exp(u_logsc - ls_max)
     peak = np.max(np.abs(u))
     if peak > 0:
         u /= peak
@@ -572,10 +678,12 @@ def run_all_methods(model_id=1, n_modes=6, freq_min=2.0, freq_max=60.0, n_freq=8
                   per_decade=per_decade, f_ref=f_ref)
     bank.report(layers + [halfspace], [freq_min, np.sqrt(freq_min*freq_max), freq_max])
     self_test(layers, halfspace, bank, omega=2*np.pi*np.sqrt(freq_min*freq_max),
-              c=0.5*(min(L_.beta for L_ in layers) + halfspace.beta) + 1j)
+              c=0.5*(min(L_.beta for L_ in layers) + halfspace.beta) + 1j,
+              f_sweep=(freq_min, freq_max))
 
     freq = np.linspace(freq_min, freq_max, n_freq)
     shape = (n_modes, n_freq)
+    c_complex = np.full(shape, np.nan + 0j, dtype=complex)
     c_ph   = np.full(shape, np.nan)
     a_simp = np.full(shape, np.nan)
     a_pert = np.full(shape, np.nan)
@@ -588,17 +696,23 @@ def run_all_methods(model_id=1, n_modes=6, freq_min=2.0, freq_max=60.0, n_freq=8
         omega = 2*np.pi*f
         modes = find_modes(omega, layers, halfspace, bank, n_modes, seeds=prev)
         prev = modes
+        # Real-axis roots of Re(D) = 0 for the genuine perturbation method
+        real_roots = find_real_roots(omega, layers, halfspace, bank, n_modes=max(n_modes*2, 12))
         for m, c in enumerate(modes):
             cp, al, qinv = observables(c, omega)
-            c_ph[m, i]   = cp
+            c_complex[m, i] = c
+            c_ph[m, i]    = cp
             a_exact[m, i] = al
-            Q_L[m, i]    = 1.0/qinv if qinv else np.nan
-            a_simp[m, i] = alpha_simplified(omega, c.real, layers)
-            a_pert[m, i] = alpha_perturbation(omega, c.real, layers, halfspace, bank)[0]
+            Q_L[m, i]     = 1.0/qinv if qinv else np.nan
+            a_simp[m, i]  = alpha_simplified(omega, cp, layers)
+            if real_roots:
+                cr = min(real_roots, key=lambda r: abs(r - c.real))
+                if abs(cr - c.real) < 0.05*c.real:
+                    a_pert[m, i] = alpha_perturbation(omega, cr, layers, halfspace, bank)[0]
         if i % max(1, n_freq//10) == 0:
             print(f"f = {f:6.2f} Hz -> {len(modes)} mode(s)")
     print("=" * 78)
-    return freq, c_ph, a_simp, a_pert, a_exact, Q_L, layers, halfspace, bank
+    return freq, c_ph, a_simp, a_pert, a_exact, Q_L, layers, halfspace, bank, c_complex
 
 
 def plot_method_comparison(freq, a_simp, a_pert, a_exact, model_id):
@@ -606,9 +720,9 @@ def plot_method_comparison(freq, a_simp, a_pert, a_exact, model_id):
     colors = plt.cm.tab10(np.arange(max(n_used, 1)))
     fig, ax = plt.subplots(2, 2, figsize=(12, 9), dpi=600)
 
-    for data, a, title in [(a_simp, ax[0, 0], "(a) Simplified:  $\\omega/(2cQ_{eff})$"),
-                           (a_pert, ax[0, 1], "(b) Perturbation: fixed $\\Re c$"),
-                           (a_exact, ax[1, 0], "(c) Exact: complex root of $D$")]:
+    for data, a, title in [(a_simp, ax[0, 0], "(a) Simplified:  $\\omega/(2c_{\\mathrm{phase}}Q_{\\mathrm{eff}})$"),
+                           (a_pert, ax[0, 1], "(b) Perturbation: real-axis root of $\\Re D = 0$"),
+                           (a_exact, ax[1, 0], "(c) Exact: complex root of $D = 0$")]:
         for m in range(n_used):
             ok = np.isfinite(data[m])
             if ok.any():
@@ -639,8 +753,10 @@ def plot_method_comparison(freq, a_simp, a_pert, a_exact, model_id):
     plt.show()
 
 
-def plot_eigenfunctions(freq, c_ph, layers, halfspace, bank, model_id, freq_indices=None):
-    n_used = int(np.isfinite(c_ph).any(axis=1).sum())
+def plot_eigenfunctions(freq, c_complex, layers, halfspace, bank, model_id, freq_indices=None):
+    """Plot normalised |u_y(z)| for the first three modes using the stored
+    complex roots `c_complex` (avoids re-solving without continuation seeds)."""
+    n_used = int(np.isfinite(c_complex).any(axis=1).sum())
     if n_used == 0:
         print("No modes to plot.")
         return
@@ -658,14 +774,11 @@ def plot_eigenfunctions(freq, c_ph, layers, halfspace, bank, model_id, freq_indi
     for m in range(n_show):
         ax = axes[m]
         for k, idx in enumerate(freq_indices):
-            cp = c_ph[m, idx]
-            if not np.isfinite(cp):
+            c_root = c_complex[m, idx]
+            if not np.isfinite(c_root):
                 continue
             omega = 2*np.pi*freq[idx]
-            modes = find_modes(omega, layers, halfspace, bank, n_used)
-            if m >= len(modes):
-                continue
-            z, u, res = compute_eigenfunction(omega, modes[m], layers, halfspace, bank)
+            z, u, res = compute_eigenfunction(omega, c_root, layers, halfspace, bank)
             worst = max(worst, res)
             ax.plot(np.abs(u), z, color=colors[k], lw=1.8, label=f"f = {freq[idx]:.2f} Hz")
         zc = 0.0
