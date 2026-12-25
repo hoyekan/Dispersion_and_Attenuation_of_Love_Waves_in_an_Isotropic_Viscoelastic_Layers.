@@ -6,9 +6,12 @@ The theoretical framework follows the classic work of [Thomson (1950)](#referenc
 
 ## Repository Contents
 
-- `Love Waves/love_engine.py` – the numerical engine: Thomson–Haskell propagator, constant-Q Generalized Maxwell body fit, and complex-root dispersion solver. `Love Waves` also contain a pdf file that detailed the mathematical derivations.
-- `Love Waves/Complex Velocity Method.ipynb` – driver notebook that produces the figures below and other models used in the study.
-- `Plots/` – contains generated figures for Model 1.
+- `Love Wave in a Stack of N Isotropic ViscoElastic Shear Layers over a Half-space Using Thomson-Haskell Propagation Matrix.tex` – LaTeX source of the full write-up (compile with `pdflatex` + `biber`; `References.bib`, `GMB.png`, `Numerical_Results.tex`, and the figures in `Plots/` are its inputs). The `.pdf` of the same name is the compiled document.
+- `Numerical_Results.tex` – the numerical-results section, `\input` by the main source.
+- `Love Waves/love_engine.py` – the numerical engine: Thomson–Haskell propagator, constant-Q Generalized Maxwell body fit, and complex-root dispersion solver.
+- `Love Waves/Complex Velocity Method.ipynb` – main driver notebook running Models 1, 3, and 4, plus the three-method attenuation comparison, eigenfunctions, and modal quality factor $Q_L(\omega)$.
+- `Love Waves/Model 1.ipynb` – standalone driver that regenerates the four Model 1 figures in `Plots/`.
+- `Plots/` – generated figures for Model 1 (referenced below and in `Numerical_Results.tex`).
 
 ## Results
 
@@ -17,7 +20,7 @@ The theoretical framework follows the classic work of [Thomson (1950)](#referenc
 **Phase Velocity Dispersion Curve**
 ![Phase Velocity Dispersion Curve](Plots/Model_1_PhaseVelocity.png)
 
-**Attenuation Coefficient Curve (Simplified Q averaging):** This assumes weak attenuation (![Q >> 1](https://latex.codecogs.com/svg.latex?Q%20%5Cgg%201)) and uses a thickness-weighted average quality factor over the layers (see the notebook for the derivation).
+**Attenuation Coefficient Curve (Simplified Q averaging):** This assumes weak attenuation (![Q >> 1](https://latex.codecogs.com/svg.latex?Q%20%5Cgg%201)) and replaces the depth-dependent layer quality factors by their thickness-weighted mean `Q_eff = sum(h_j * Q_j) / sum(h_j)` (`Q_eff = 30` for Model 1).
 
 With the ![convention](https://latex.codecogs.com/svg.latex?e%5E%7Bi%28%5Comega%20t%20-%20kx%29%7D) convention, the complex wavenumber is ![k = k_r - i\alpha](https://latex.codecogs.com/svg.latex?k%20%3D%20k_r%20-%20i%5Calpha) with ![alpha > 0](https://latex.codecogs.com/svg.latex?%5Calpha%20%3E%200). For small attenuation (![Q >> 1](https://latex.codecogs.com/svg.latex?Q%20%5Cgg%201)), the standard formulation is:
 
